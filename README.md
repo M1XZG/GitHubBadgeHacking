@@ -173,7 +173,12 @@ The app will check your Python version and let you know if it's too old.
 │   │   ├── ConfigurationPanel.tsx
 │   │   └── SimulatorPanel.tsx
 │   ├── shared/        # Used by both the main process and the UI
-│   │   ├── badges.ts       # Badge profiles and detection
+│   │   ├── badges/         # One profile per badge year, plus detection
+│   │   │   ├── index.ts         # Registry and detectBadge()
+│   │   │   ├── types.ts         # BadgeProfile shape
+│   │   │   ├── common.ts        # Fields and groups shared by badges
+│   │   │   ├── universe-2025.ts
+│   │   │   └── universe-2026.ts
 │   │   └── secretsFile.ts  # secrets.py reading and in-place updates
 │   └── App.tsx        # Main app layout
 ├── badge-files/       # Files to copy to badge
@@ -183,7 +188,7 @@ The app will check your Python version and let you know if it's too old.
 
 ### Adding a new badge
 
-Everything that differs between badges lives in a profile in `src/shared/badges.ts`: the settings fields, where settings are stored, the badger/home folder, disk mode and bootloader instructions, the simulator, and which apps are protected. To support a new badge, add a profile, give it a few markers in `detectBadge()`, and the badge menu, settings form and other tabs pick it up. Run `npm run typecheck` to check both the UI and the main process.
+Each badge has its own profile file in `src/shared/badges/`, such as `universe-2026.ts`. A profile holds everything that differs between badges: the settings fields, where settings are stored, the badger/home folder, disk mode and bootloader instructions, the simulator, which apps are protected, and the files that identify the badge on its drive. To support a new badge, copy one of the existing profiles to a new file, change what's different, and add it to `PROFILES` in `src/shared/badges/index.ts`. The badge menu, auto-detection, settings form and other tabs pick it up from there. Run `npm run typecheck` to check both the UI and the main process.
 
 ## Related Projects
 
