@@ -1,6 +1,6 @@
 # GitHub Badge Customizer
 
-A desktop app for hacking on the GitHub Universe 2025 badge (Badger 2350). Configure WiFi, manage apps, flash firmware, and skip that startup animation.
+A desktop app for hacking on the GitHub Universe badges (2025 and 2026). Configure WiFi, manage apps, flash firmware, and skip that startup animation.
 
 ![Electron](https://img.shields.io/badge/Electron-40-blue?logo=electron)
 ![React](https://img.shields.io/badge/React-19-blue?logo=react)
@@ -17,6 +17,35 @@ Got a badge from GitHub Universe 2025? This app lets you:
 - **Preview your setup** — See how apps will look before writing to the badge
 
 The badge is based on the [Pimoroni Tufty 2350](https://shop.pimoroni.com/products/tufty-2350) with an RP2350 chip, a 160×120 color display, and WiFi.
+
+## Supported Badges
+
+Pick your badge from the **Badge** menu in the sidebar, or leave it on **Auto-detect**. Auto-detect looks at the apps and `secrets.py` keys on the BADGER drive and remembers the result, so after the badge has been in disk mode once the app knows what it is.
+
+| | Universe 2025 | Universe 2026 |
+|---|---|---|
+| Hardware | Tufty Edition (Badger 2350) | Tufty 2350 derivative with touch controls and an IMU |
+| Settings | `secrets.py` on the BADGER drive | `/secrets.py` on the badge, read and written over USB |
+| Settings fields | WiFi, GitHub, weather location, WLED | WiFi, region, timezone, GitHub, contact card |
+| Apps source | `badge25/` in badger/home | `badge/` in badger/home |
+| Simulator | Pygame | [Web simulator](https://badger.github.io/editor) |
+| UI mods | Yes | No (they use the 2025 API) |
+
+Saving only changes the keys the app manages. Comments and any other settings in `secrets.py` are left as they were.
+
+### Universe 2026 settings
+
+The 2026 firmware reads `/secrets.py` from the badge's own writable storage first. If that file exists, which it does once the badge's Settings app has saved anything, it ignores `secrets.py` on the BADGER drive completely. Editing the drive copy then has no effect.
+
+So for a 2026 badge the app talks to the badge over USB serial while it's running normally (not in disk mode). Click **Load from Badge**, edit, then **Save Configuration**. Both steps restart the badge. If the drive copy has values the badge is ignoring, the app shows them and copies them across when you save.
+
+This needs [`mpremote`](https://docs.micropython.org/en/latest/reference/mpremote.html):
+
+```bash
+python3 -m pip install mpremote
+```
+
+The same connection powers **Switch to Disk Mode** on the Apps tab and **Restart into bootloader** on the Firmware tab, so you don't have to find the RESET button.
 
 ## Quick Start
 
@@ -36,7 +65,9 @@ Connect your badge in disk mode (hold A while plugging in USB) and start customi
 
 ## Badge Disk Mode
 
-To edit files on your badge:
+On the 2026 badge, tap RESET twice, open the **Mass Storage** app, or use **Switch to Disk Mode** in this app. The BADGER drive is the badge's `/system` folder, with apps in `apps/`.
+
+On the 2025 badge, to edit files:
 
 1. Hold the **A button** while plugging in USB
 2. The badge mounts as a drive called `BADGER`
@@ -90,12 +121,15 @@ Apps live in two places on the badge:
 
 ### Installing Apps
 
-The App Store in this tool pulls from the [badger/home](https://github.com/badger/home) repo. Set up the simulator first (it clones the repo), then you can install apps to your badge.
+The App Store in this tool pulls from the [badger/home](https://github.com/badger/home) repo, using the folder that matches your badge (`badge25/` for 2025, `badge/` for 2026). Download the repo from the Simulator tab first, then you can install apps to your badge.
 
 Or manually:
 
 ```bash
-# Copy an app folder to your badge
+# Universe 2025
+cp -r ~/.github-badge-customizer/badger-home/badge25/apps/snake /Volumes/BADGER/apps/
+
+# Universe 2026
 cp -r ~/.github-badge-customizer/badger-home/badge/apps/snake /Volumes/BADGER/apps/
 ```
 
@@ -109,7 +143,9 @@ rm -rf /Volumes/BADGER/apps/snake
 
 ## Simulator
 
-There's an official simulator in the [badger/home](https://github.com/badger/home) repo. It's a Pygame app that recreates the badge display.
+For the 2026 badge, the Simulator tab opens the official [web simulator](https://badger.github.io/editor) in your browser.
+
+For the 2025 badge, there's an official simulator in the [badger/home](https://github.com/badger/home) repo (`badge25/simulator`). It's a Pygame app that recreates the badge display.
 
 **Requirements:**
 - Python 3.10+ (the simulator uses union types like `A | B`)
@@ -136,11 +172,18 @@ The app will check your Python version and let you know if it's too old.
 │   │   ├── BadgePreview.tsx
 │   │   ├── ConfigurationPanel.tsx
 │   │   └── SimulatorPanel.tsx
+│   ├── shared/        # Used by both the main process and the UI
+│   │   ├── badges.ts       # Badge profiles and detection
+│   │   └── secretsFile.ts  # secrets.py reading and in-place updates
 │   └── App.tsx        # Main app layout
 ├── badge-files/       # Files to copy to badge
 │   └── main.py        # Custom boot script
 └── package.json
 ```
+
+### Adding a new badge
+
+Everything that differs between badges lives in a profile in `src/shared/badges.ts`: the settings fields, where settings are stored, the badger/home folder, disk mode and bootloader instructions, the simulator, and which apps are protected. To support a new badge, add a profile, give it a few markers in `detectBadge()`, and the badge menu, settings form and other tabs pick it up. Run `npm run typecheck` to check both the UI and the main process.
 
 ## Related Projects
 
@@ -177,6 +220,7 @@ The app will check your Python version and let you know if it's too old.
 
 **Badge not detected?**
 - Make sure you held A while plugging in (disk mode)
+- On a 2026 badge that's running normally, the status shows **Connected (USB)**. If it doesn't, check `mpremote devs` lists a `2e8a:1101` device
 - Try a different USB cable (some are charge-only)
 - Check if it mounted: `ls /Volumes/BADGER`
 
@@ -194,5 +238,5 @@ MIT — do whatever you want with it.
 
 ---
 
-Built for hacking on the GitHub Universe 2025 badge. Based on the excellent work at [badger/home](https://github.com/badger/home).
+Built for hacking on the GitHub Universe 2025 and 2026 badges. Based on the excellent work at [badger/home](https://github.com/badger/home).
 

@@ -2,7 +2,7 @@ interface ConnectionStatusProps {
   status: {
     connected: boolean
     path: string | null
-    mode: 'disk' | 'bootsel' | 'disconnected'
+    mode: 'disk' | 'bootsel' | 'serial' | 'disconnected'
   }
   onRefresh: () => void
 }
@@ -15,7 +15,16 @@ export default function ConnectionStatus({ status, onRefresh }: ConnectionStatus
         text: 'text-base-content/60',
         dot: 'bg-base-content/30',
         label: 'Disconnected',
-        icon: 'plug-off'
+        icon: 'icon-[tabler--plug-off]'
+      }
+    }
+    if (status.mode === 'serial') {
+      return {
+        bg: 'bg-info/15 border border-info/30',
+        text: 'text-info',
+        dot: 'bg-info animate-pulse',
+        label: 'Connected (USB)',
+        icon: 'icon-[tabler--plug-connected]'
       }
     }
     if (status.mode === 'disk') {
@@ -24,7 +33,7 @@ export default function ConnectionStatus({ status, onRefresh }: ConnectionStatus
         text: 'text-success',
         dot: 'bg-success animate-pulse-green',
         label: 'Connected (Disk Mode)',
-        icon: 'plug-connected'
+        icon: 'icon-[tabler--plug-connected]'
       }
     }
     return {
@@ -32,7 +41,7 @@ export default function ConnectionStatus({ status, onRefresh }: ConnectionStatus
       text: 'text-warning',
       dot: 'bg-warning animate-pulse',
       label: 'Connected (BOOTSEL)',
-      icon: 'plug-connected'
+      icon: 'icon-[tabler--plug-connected]'
     }
   }
 
@@ -41,7 +50,7 @@ export default function ConnectionStatus({ status, onRefresh }: ConnectionStatus
   return (
     <div className="flex items-center gap-2">
       <div className={`flex items-center gap-3 px-4 py-2.5 rounded-xl ${config.bg}`}>
-        <span className={`icon-[tabler--${config.icon}] size-4 ${config.text}`}></span>
+        <span className={`${config.icon} size-4 ${config.text}`}></span>
         <div className="flex items-center gap-2">
           <span className={`size-2 rounded-full ${config.dot}`}></span>
           <span className={`text-sm font-semibold ${config.text}`}>

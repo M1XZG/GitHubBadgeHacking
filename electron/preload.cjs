@@ -4,10 +4,11 @@ const { contextBridge, ipcRenderer } = require('electron');
 contextBridge.exposeInMainWorld('electronAPI', {
   // Badge status
   getBadgeStatus: () => ipcRenderer.invoke('badge:getStatus'),
+  setBadgeSelection: (selection) => ipcRenderer.invoke('badge:setSelection', selection),
   
   // Configuration
   readConfig: () => ipcRenderer.invoke('badge:readConfig'),
-  writeConfig: (config) => ipcRenderer.invoke('badge:writeConfig', config),
+  writeConfig: (config, expectedBadge, baseline) => ipcRenderer.invoke('badge:writeConfig', config, expectedBadge, baseline),
   
   // Firmware
   flashFirmware: (filePath) => ipcRenderer.invoke('badge:flashFirmware', filePath),
@@ -36,5 +37,10 @@ contextBridge.exposeInMainWorld('electronAPI', {
   simulatorInstallPygame: () => ipcRenderer.invoke('simulator:installPygame'),
   simulatorLaunch: (config, appPath) => ipcRenderer.invoke('simulator:launch', config, appPath),
   simulatorListApps: () => ipcRenderer.invoke('simulator:listApps'),
-  simulatorOpenFolder: () => ipcRenderer.invoke('simulator:openFolder')
+  simulatorOpenFolder: () => ipcRenderer.invoke('simulator:openFolder'),
+  
+  // USB serial (badges that support it)
+  serialStatus: () => ipcRenderer.invoke('serial:status'),
+  serialEnterDiskMode: () => ipcRenderer.invoke('serial:enterDiskMode'),
+  serialEnterBootloader: () => ipcRenderer.invoke('serial:enterBootloader')
 });

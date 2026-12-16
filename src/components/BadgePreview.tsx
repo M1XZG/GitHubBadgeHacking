@@ -1,13 +1,5 @@
 import { useState, useEffect } from 'react'
-
-interface BadgeConfig {
-  WIFI_SSID: string
-  WIFI_PASSWORD: string
-  GITHUB_USERNAME: string
-  GITHUB_TOKEN: string
-  WEATHER_LOCATION?: string | null
-  WLED_IP?: string
-}
+import type { BadgeConfig, BadgeProfile } from '../shared/badges'
 
 interface AppInfo {
   name: string
@@ -15,11 +7,14 @@ interface AppInfo {
 }
 
 interface BadgePreviewProps {
+  profile: BadgeProfile
   config: BadgeConfig
   isConnected: boolean
 }
 
-export default function BadgePreview({ config, isConnected }: BadgePreviewProps) {
+export default function BadgePreview({ profile, config, isConnected }: BadgePreviewProps) {
+  const { width, height, hires } = profile.display
+  const displaySize = `${width} × ${height}${hires ? ` (${hires.width} × ${hires.height} HIRES)` : ''}`
   const [apps, setApps] = useState<AppInfo[]>([])
   const [currentApp, setCurrentApp] = useState<string>('badge')
   const [isLoading, setIsLoading] = useState(false)
@@ -204,11 +199,11 @@ export default function BadgePreview({ config, isConnected }: BadgePreviewProps)
           </div>
           <div>
             <h2 className="font-bold text-base-content">Badge Preview</h2>
-            <p className="text-xs text-base-content/50">160×120 display simulation</p>
+            <p className="text-xs text-base-content/50">{width}×{height} display simulation</p>
           </div>
         </div>
 
-        {/* Badge Display Mock - 160x120 aspect ratio (4:3) */}
+        {/* Badge Display Mock - 4:3 aspect ratio */}
         <div className="relative">
           {/* Badge Frame */}
           <div className="bg-gray-900 rounded-2xl p-3 shadow-2xl">
@@ -239,7 +234,7 @@ export default function BadgePreview({ config, isConnected }: BadgePreviewProps)
             
             {/* Physical buttons mockup */}
             <div className="flex justify-center gap-2 mt-2">
-              {['A', 'B', 'C'].map(btn => (
+              {profile.previewButtons.map(btn => (
                 <div key={btn} className="w-4 h-4 rounded-full bg-gray-700 border border-gray-600 flex items-center justify-center">
                   <span className="text-[6px] text-gray-400">{btn}</span>
                 </div>
@@ -274,7 +269,7 @@ export default function BadgePreview({ config, isConnected }: BadgePreviewProps)
         <div className="mt-6 space-y-3">
           <div className="flex items-center justify-between py-2 border-b border-base-300/50">
             <span className="text-sm text-base-content/50">Display</span>
-            <span className="font-mono text-sm text-base-content">160 × 120</span>
+            <span className="font-mono text-sm text-base-content">{displaySize}</span>
           </div>
           <div className="flex items-center justify-between py-2 border-b border-base-300/50">
             <span className="text-sm text-base-content/50">WiFi</span>

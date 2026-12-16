@@ -1,4 +1,5 @@
 import { useState, useEffect } from 'react'
+import type { BadgeProfile } from '../shared/badges'
 
 interface AppInfo {
   name: string
@@ -11,7 +12,9 @@ interface ModInfo {
 }
 
 interface AppsPanelProps {
+  profile: BadgeProfile
   isConnected: boolean
+  canSwitchToDisk: boolean
   showNotification: (type: 'success' | 'error' | 'info', message: string) => void
 }
 
@@ -29,7 +32,23 @@ const appMetadata: Record<string, { description: string; icon: string; isSystem?
   commits: { description: 'Breakout with GitHub greens', icon: 'git-commit' },
 }
 
-export default function AppsPanel({ isConnected, showNotification }: AppsPanelProps) {
+export default function AppsPanel({ profile, isConnected, canSwitchToDisk, showNotification }: AppsPanelProps) {
+  const [isSwitching, setIsSwitching] = useState(false)
+
+  const handleEnterDiskMode = async () => {
+    if (!window.electronAPI) return
+    setIsSwitching(true)
+    try {
+      const result = await window.electronAPI.serialEnterDiskMode()
+      showNotification(
+        result.success ? 'info' : 'error',
+        result.success ? `${result.message}. The BADGER drive should appear shortly.` : result.error || 'Failed to switch modes'
+      )
+    } finally {
+      setIsSwitching(false)
+    }
+  }
+
   const [installedApps, setInstalledApps] = useState<AppInfo[]>([])
   const [availableApps, setAvailableApps] = useState<AppInfo[]>([])
   const [availableMods, setAvailableMods] = useState<ModInfo[]>([])
@@ -196,7 +215,8 @@ export default function AppsPanel({ isConnected, showNotification }: AppsPanelPr
   }
 
   const getAppMeta = (name: string) => {
-    return appMetadata[name] || { description: 'Custom app', icon: 'app-window' }
+    const meta = appMetadata[name] || { description: 'Custom app', icon: 'app-window' }
+    return { ...meta, isSystem: meta.isSystem || profile.protectedApps.includes(name) }
   }
 
   return (
@@ -243,6 +263,16 @@ export default function AppsPanel({ isConnected, showNotification }: AppsPanelPr
             <p className="text-base-content/50 max-w-md mt-2">
               Connect your badge in disk mode to view and manage installed applications.
             </p>
+            {canSwitchToDisk && (
+              <button className="btn btn-primary h-11 gap-2 mt-6" onClick={handleEnterDiskMode} disabled={isSwitching}>
+                {isSwitching ? (
+                  <span className="loading loading-spinner loading-sm"></span>
+                ) : (
+                  <span className="icon-[tabler--usb] size-5"></span>
+                )}
+                Switch to Disk Mode
+              </button>
+            )}
           </div>
         </div>
       ) : (
@@ -389,6 +419,7 @@ export default function AppsPanel({ isConnected, showNotification }: AppsPanelPr
           </div>
 
           {/* UI Mods Section */}
+          {profile.supportsMods && (
           <div className="card border-secondary/30">
             <div className="card-body p-6">
               <div className="flex items-center justify-between mb-5">
@@ -466,6 +497,7 @@ export default function AppsPanel({ isConnected, showNotification }: AppsPanelPr
               )}
             </div>
           </div>
+          )}
 
           {/* App Development */}
           <div className="card">
@@ -497,7 +529,7 @@ export default function AppsPanel({ isConnected, showNotification }: AppsPanelPr
 
               <div className="flex gap-3 mt-6">
                 <a
-                  href="https://github.com/badger/home"
+                  href={profile.docsUrl}
                   target="_blank"
                   rel="noopener noreferrer"
                   className="btn btn-outline h-11 gap-2"
