@@ -1,6 +1,13 @@
+import type { TabType } from '../App'
+import { BADGE_IDS, BADGE_PROFILES, type BadgeId, type BadgeProfile, type BadgeSelection } from '../shared/badges'
+
 interface SidebarProps {
   activeTab: string
-  setActiveTab: (tab: 'config' | 'badge-info' | 'firmware' | 'apps' | 'simulator') => void
+  setActiveTab: (tab: TabType) => void
+  profile: BadgeProfile
+  selection: BadgeSelection
+  detectedBadge: BadgeId | null
+  onSelectBadge: (selection: BadgeSelection) => void
 }
 
 const navItems = [
@@ -11,7 +18,9 @@ const navItems = [
   { id: 'simulator', label: 'Simulator', icon: 'device-gamepad-2', description: 'Test without badge' },
 ] as const
 
-export default function Sidebar({ activeTab, setActiveTab }: SidebarProps) {
+export default function Sidebar({ activeTab, setActiveTab, profile, selection, detectedBadge, onSelectBadge }: SidebarProps) {
+  const visibleItems = navItems.filter(item => item.id !== 'badge-info' || profile.supportsEinkInfo)
+
   return (
     <aside className="w-72 bg-linear-to-b from-base-200 to-base-100 border-r border-base-300/50 flex flex-col">
       {/* Draggable Logo Area */}
@@ -22,9 +31,30 @@ export default function Sidebar({ activeTab, setActiveTab }: SidebarProps) {
           </div>
           <div>
             <h1 className="font-bold text-lg text-base-content">Badge Customizer</h1>
-            <p className="text-xs text-base-content/50 font-medium">GitHub Universe 2025</p>
+            <p className="text-xs text-base-content/50 font-medium">{profile.name}</p>
           </div>
         </div>
+      </div>
+
+      {/* Badge Selector */}
+      <div className="px-6 no-drag">
+        <label className="label pb-1" htmlFor="badge-select">
+          <span className="text-xs font-semibold text-base-content/40 uppercase tracking-wider">Badge</span>
+        </label>
+        <select
+          id="badge-select"
+          className="select select-sm w-full"
+          value={selection}
+          onChange={(e) => onSelectBadge(e.target.value as BadgeSelection)}
+        >
+          <option value="auto">
+            Auto-detect{detectedBadge ? ` (${BADGE_PROFILES[detectedBadge].name})` : ''}
+          </option>
+          {BADGE_IDS.map(id => (
+            <option key={id} value={id}>{BADGE_PROFILES[id].name}</option>
+          ))}
+        </select>
+        <p className="text-xs text-base-content/40 mt-1.5">{profile.hardware}</p>
       </div>
 
       {/* Navigation Label */}
@@ -34,7 +64,7 @@ export default function Sidebar({ activeTab, setActiveTab }: SidebarProps) {
 
       {/* Navigation */}
       <nav className="flex-1 px-4 space-y-1.5 no-drag">
-        {navItems.map((item) => (
+        {visibleItems.map((item) => (
           <button
             key={item.id}
             onClick={() => setActiveTab(item.id)}
@@ -69,7 +99,7 @@ export default function Sidebar({ activeTab, setActiveTab }: SidebarProps) {
             </div>
             <div className="text-xs">
               <p className="font-semibold text-info mb-1">Quick Tip</p>
-              <p className="text-base-content/60 leading-relaxed">Connect via USB and tap RESET twice to enter disk mode.</p>
+              <p className="text-base-content/60 leading-relaxed">{profile.diskModeTip}</p>
             </div>
           </div>
         </div>

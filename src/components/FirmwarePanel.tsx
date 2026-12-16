@@ -1,17 +1,31 @@
 import { useState } from 'react'
+import type { BadgeProfile } from '../shared/badges'
 
 interface FirmwarePanelProps {
+  profile: BadgeProfile
   badgeStatus: {
     connected: boolean
     path: string | null
-    mode: 'disk' | 'bootsel' | 'disconnected'
+    mode: 'disk' | 'bootsel' | 'serial' | 'disconnected'
   }
   showNotification: (type: 'success' | 'error' | 'info', message: string) => void
 }
 
-export default function FirmwarePanel({ badgeStatus, showNotification }: FirmwarePanelProps) {
+export default function FirmwarePanel({ profile, badgeStatus, showNotification }: FirmwarePanelProps) {
   const [selectedFile, setSelectedFile] = useState<string | null>(null)
   const [isFlashing, setIsFlashing] = useState(false)
+  const [isSwitching, setIsSwitching] = useState(false)
+
+  const handleEnterBootloader = async () => {
+    if (!window.electronAPI) return
+    setIsSwitching(true)
+    try {
+      const result = await window.electronAPI.serialEnterBootloader()
+      showNotification(result.success ? 'info' : 'error', result.success ? `${result.message}. The RP2350 drive should appear shortly.` : result.error || 'Failed to switch modes')
+    } finally {
+      setIsSwitching(false)
+    }
+  }
 
   const handleSelectFirmware = async () => {
     if (!window.electronAPI) return
@@ -68,7 +82,7 @@ export default function FirmwarePanel({ badgeStatus, showNotification }: Firmwar
             <div className={`step ${isBootselMode ? 'step-primary' : ''}`}>
               <div className="step-content">
                 <span className="font-semibold">Enter BOOTSEL</span>
-                <span className="text-xs text-base-content/50">Hold HOME + tap RESET</span>
+                <span className="text-xs text-base-content/50">{profile.bootloader.short}</span>
               </div>
             </div>
             <div className={`step ${selectedFile ? 'step-primary' : ''}`}>
@@ -183,7 +197,17 @@ export default function FirmwarePanel({ badgeStatus, showNotification }: Firmwar
           {!isBootselMode && (
             <div className="alert alert-info mt-5">
               <span className="icon-[tabler--info-circle] size-5"></span>
-              <span>Put your badge in BOOTSEL mode: Hold HOME button, tap RESET, then release HOME</span>
+              <span>{profile.bootloader.full}</span>
+              {profile.supportsSerialControl && (
+                <button className="btn btn-sm btn-outline gap-2 ml-auto shrink-0" onClick={handleEnterBootloader} disabled={isSwitching}>
+                  {isSwitching ? (
+                    <span className="loading loading-spinner loading-xs"></span>
+                  ) : (
+                    <span className="icon-[tabler--cpu] size-4"></span>
+                  )}
+                  Restart into bootloader
+                </button>
+              )}
             </div>
           )}
         </div>

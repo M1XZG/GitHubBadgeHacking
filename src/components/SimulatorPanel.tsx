@@ -1,13 +1,5 @@
 import { useState, useEffect } from 'react'
-
-interface BadgeConfig {
-  WIFI_SSID: string
-  WIFI_PASSWORD: string
-  GITHUB_USERNAME: string
-  GITHUB_TOKEN: string
-  WEATHER_LOCATION?: string | null
-  WLED_IP?: string
-}
+import type { BadgeConfig, BadgeProfile } from '../shared/badges'
 
 interface SimulatorApp {
   name: string
@@ -22,11 +14,13 @@ interface PythonStatus {
 }
 
 interface SimulatorPanelProps {
+  profile: BadgeProfile
   config: BadgeConfig
   showNotification: (type: 'success' | 'error' | 'info', message: string) => void
 }
 
-export default function SimulatorPanel({ config, showNotification }: SimulatorPanelProps) {
+export default function SimulatorPanel({ profile, config, showNotification }: SimulatorPanelProps) {
+  const webSimulatorUrl = profile.simulator.kind === 'web' ? profile.simulator.url : null
   const [isInstalled, setIsInstalled] = useState(false)
   const [isPygameInstalled, setIsPygameInstalled] = useState(false)
   const [pythonStatus, setPythonStatus] = useState<PythonStatus>({ installed: false, version: null, compatible: false })
@@ -179,10 +173,18 @@ export default function SimulatorPanel({ config, showNotification }: SimulatorPa
           </div>
 
           <div className="p-4 rounded-xl bg-base-100 border border-base-300/50">
-            <p className="text-sm text-base-content/70">
-              The simulator uses the official <a href="https://github.com/badger/home" target="_blank" rel="noopener noreferrer" className="text-primary hover:underline font-semibold">badger/home</a> repository. 
-              It recreates the badge's 160×120 display using Pygame, letting you test apps and see your GitHub stats before writing to the badge.
-            </p>
+            {webSimulatorUrl ? (
+              <p className="text-sm text-base-content/70">
+                The {profile.name} badge uses the official web simulator, which runs badge apps in your browser.
+                Download the <a href="https://github.com/badger/home" target="_blank" rel="noopener noreferrer" className="text-primary hover:underline font-semibold">badger/home</a> repository
+                below to browse and install its apps from the Apps tab.
+              </p>
+            ) : (
+              <p className="text-sm text-base-content/70">
+                The simulator uses the official <a href="https://github.com/badger/home" target="_blank" rel="noopener noreferrer" className="text-primary hover:underline font-semibold">badger/home</a> repository. 
+                It recreates the badge's {profile.display.width}×{profile.display.height} display using Pygame, letting you test apps and see your GitHub stats before writing to the badge.
+              </p>
+            )}
           </div>
         </div>
       </div>
@@ -193,6 +195,7 @@ export default function SimulatorPanel({ config, showNotification }: SimulatorPa
           <h3 className="font-bold text-base-content mb-5">Prerequisites</h3>
           
           <div className="space-y-3">
+            {!webSimulatorUrl && (<>
             {/* Python Check */}
             <div className="flex items-center justify-between p-4 rounded-xl bg-base-100 border border-base-300/50">
               <div className="flex items-center gap-4">
@@ -274,6 +277,8 @@ export default function SimulatorPanel({ config, showNotification }: SimulatorPa
               )}
             </div>
 
+            </>)}
+
             {/* Simulator Repo Check */}
             <div className="flex items-center justify-between p-4 rounded-xl bg-base-100 border border-base-300/50">
               <div className="flex items-center gap-4">
@@ -323,8 +328,29 @@ export default function SimulatorPanel({ config, showNotification }: SimulatorPa
         </div>
       </div>
 
+      {/* Web Simulator */}
+      {webSimulatorUrl && (
+        <div className="card">
+          <div className="card-body p-6">
+            <h3 className="font-bold text-base-content mb-3">Web Simulator</h3>
+            <p className="text-sm text-base-content/60 mb-5">
+              Opens in your browser. Settings you enter there stay in the browser and are not copied to your badge.
+            </p>
+            <a
+              href={webSimulatorUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="btn btn-primary btn-lg w-full gap-2"
+            >
+              <span className="icon-[tabler--external-link] size-5"></span>
+              Open Web Simulator
+            </a>
+          </div>
+        </div>
+      )}
+
       {/* Launch Simulator */}
-      {allPrerequisitesMet && (
+      {!webSimulatorUrl && allPrerequisitesMet && (
         <div className="card">
           <div className="card-body p-6">
             <h3 className="font-bold text-base-content mb-5">Launch Simulator</h3>
@@ -405,7 +431,7 @@ export default function SimulatorPanel({ config, showNotification }: SimulatorPa
       )}
 
       {/* Not Ready */}
-      {!allPrerequisitesMet && (
+      {!webSimulatorUrl && !allPrerequisitesMet && (
         <div className="card border-warning/30">
           <div className="card-body p-6 text-center">
             <span className="icon-[tabler--alert-triangle] size-12 text-warning/50 mx-auto mb-3"></span>

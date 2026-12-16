@@ -1,0 +1,165 @@
+import type { BadgeConfig, BadgeProfile, ConfigField } from './badges'
+
+interface ParsedLiteral {
+  value: string
+  end: number
+}
+
+const ESCAPES: Record<string, string> = { n: '\n', r: '\r', t: '\t', '\\': '\\', '"': '"', "'": "'" }
+
+// Parses a simple Python literal (str, int/float, None, True/False) starting at `start`.
+function parseLiteral(text: string, start: number): ParsedLiteral | null {
+  const quote = text[start]
+  if (quote === '"' || quote === "'") {
+    let value = ''
+    for (let i = start + 1; i < text.length; i++) {
+      const ch = text[i]
+      if (ch === '\\' && i + 1 < text.length) {
+        const next = text[++i]
+        value += ESCAPES[next] ?? `\\${next}`
+      } else if (ch === quote) {
+        return { value, end: i + 1 }
+      } else {
+        value += ch
+      }
+    }
+    return null
+  }
+
+  const token = /^(None|True|False|-?\d+(?:\.\d+)?)/.exec(text.slice(start))
+  if (!token) return null
+  return { value: token[1] === 'None' ? '' : token[1], end: start + token[1].length }
+}
+
+interface Assignment {
+  key: string
+  value: string | null // null when the value is not a simple literal
+  valueStart: number
+  valueEnd: number
+}
+
+function parseAssignment(line: string): Assignment | null {
+  const match = /^([A-Za-z_]\w*)\s*=\s*/.exec(line)
+  if (!match) return null
+  const valueStart = match[0].length
+  const literal = parseLiteral(line, valueStart)
+  if (!literal || !/^\s*(#.*)?$/.test(line.slice(literal.end))) {
+    return { key: match[1], value: null, valueStart, valueEnd: line.length }
+  }
+  return { key: match[1], value: literal.value, valueStart, valueEnd: literal.end }
+}
+
+export function secretKeys(content: string): string[] {
+  return content.split(/\r?\n/).map(parseAssignment).flatMap(a => (a ? [a.key] : []))
+}
+
+export function readSecrets(content: string, profile: BadgeProfile): BadgeConfig {
+  const config: BadgeConfig = Object.fromEntries(profile.configFields.map(f => [f.key, f.defaultValue ?? '']))
+  for (const line of content.split(/\r?\n/)) {
+    const assignment = parseAssignment(line)
+    if (assignment && assignment.value !== null && assignment.key in config) {
+      config[assignment.key] = assignment.value
+    }
+  }
+  return config
+}
+
+function pythonString(value: string): string {
+  const escaped = value
+    .replace(/\\/g, '\\\\')
+    .replace(/"/g, '\\"')
+    .replace(/\n/g, '\\n')
+    .replace(/\r/g, '\\r')
+    .replace(/\t/g, '\\t')
+  return `"${escaped}"`
+}
+
+export function serializeValue(field: ConfigField, raw: string | undefined): string {
+  const value = (raw ?? '').trim() === '' ? '' : raw ?? ''
+  if (field.type === 'number') {
+    const number = Number(value === '' ? field.defaultValue ?? '0' : value)
+    if (!Number.isFinite(number)) throw new Error(`${field.label} must be a number`)
+    return String(number)
+  }
+  if (value === '' && field.nullable) return 'None'
+  return pythonString(value)
+}
+
+// Updates only the managed keys in an existing secrets.py, keeping every other line.
+export function updateSecrets(content: string, profile: BadgeProfile, config: BadgeConfig): string {
+  const newline = content.includes('\r\n') ? '\r\n' : '\n'
+  const lines = content.split(/\r?\n/)
+  const fields = new Map(profile.configFields.map(f => [f.key, f]))
+  const seen = new Set<string>()
+
+  const updated = lines.map(line => {
+    const assignment = parseAssignment(line)
+    const field = assignment && fields.get(assignment.key)
+    if (!assignment || !field) return line
+    seen.add(field.key)
+
+    const wanted = config[field.key] ?? ''
+    // Leave complex values (tuples, expressions) alone unless the user typed a new value.
+    if (assignment.value === null && wanted === '') return line
+    if (assignment.value !== null && assignment.value === wanted) return line
+
+    const serialized = serializeValue(field, wanted)
+    return line.slice(0, assignment.valueStart) + serialized + line.slice(assignment.valueEnd)
+  })
+
+  const missing = profile.configFields.filter(f => !seen.has(f.key))
+  if (missing.length > 0) {
+    while (updated.length > 0 && updated[updated.length - 1] === '') updated.pop()
+    for (const field of missing) {
+      updated.push(`${field.key} = ${serializeValue(field, config[field.key])}`)
+    }
+    updated.push('')
+  }
+
+  return updated.join(newline)
+}
+
+// Three-way merge: keep what's on the badge now, except fields the user changed
+// since loading. Stops a stale form from undoing changes made on the badge.
+export function applyEdits(current: BadgeConfig, edited: BadgeConfig, baseline?: BadgeConfig): BadgeConfig {
+  if (!baseline) return edited
+  const result = { ...current }
+  for (const [key, value] of Object.entries(edited)) {
+    if (value !== baseline[key]) result[key] = value
+  }
+  return result
+}
+
+export function renderSecrets(profile: BadgeProfile, config: BadgeConfig): string {
+  const lines = ['# Badge Configuration', '# Generated by GitHub Badge Customizer', '']
+  for (const field of profile.configFields) {
+    lines.push(`${field.key} = ${serializeValue(field, config[field.key])}`)
+  }
+  lines.push('')
+  return lines.join('\n')
+}
+
+// Combines the drive copy (/system/secrets.py) with the badge's own /secrets.py,
+// which wins key by key. Also reports drive values the badge is currently ignoring.
+export function mergeSecrets(
+  system: string | null,
+  root: string | null,
+  profile: BadgeProfile
+): { config: BadgeConfig; ignoredKeys: string[] } {
+  const config = readSecrets(system ?? '', profile)
+  if (root === null) return { config, ignoredKeys: [] }
+
+  const rootValues = readSecrets(root, profile)
+  const rootKeys = new Set(secretKeys(root))
+  const systemKeys = new Set(secretKeys(system ?? ''))
+  const ignoredKeys: string[] = []
+
+  for (const field of profile.configFields) {
+    if (rootKeys.has(field.key)) {
+      config[field.key] = rootValues[field.key]
+    } else if (systemKeys.has(field.key) && config[field.key] !== '') {
+      ignoredKeys.push(field.key)
+    }
+  }
+  return { config, ignoredKeys }
+}

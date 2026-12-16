@@ -1,11 +1,6 @@
-export interface BadgeConfig {
-  WIFI_SSID: string
-  WIFI_PASSWORD: string
-  GITHUB_USERNAME: string
-  GITHUB_TOKEN: string
-  WEATHER_LOCATION?: string | null
-  WLED_IP?: string
-}
+import type { BadgeConfig, BadgeId, BadgeSelection } from '../shared/badges'
+
+export type { BadgeConfig }
 
 export interface BadgePersonalInfo {
   firstName: string
@@ -35,7 +30,16 @@ export interface SimulatorAppInfo {
 export interface BadgeStatus {
   connected: boolean
   path: string | null
-  mode: 'disk' | 'bootsel' | 'disconnected'
+  mode: 'disk' | 'bootsel' | 'serial' | 'disconnected'
+  serialPort: string | null
+  detectedBadge: BadgeId | null
+  selection: BadgeSelection
+  badge: BadgeId
+}
+
+export interface SerialStatus {
+  mpremote: boolean
+  port: string | null
 }
 
 export interface SimulatorStatus {
@@ -52,8 +56,13 @@ export interface PythonStatus {
 
 export interface ElectronAPI {
   getBadgeStatus: () => Promise<BadgeStatus>
-  readConfig: () => Promise<{ success: boolean; config?: BadgeConfig; error?: string }>
-  writeConfig: (config: BadgeConfig) => Promise<{ success: boolean; error?: string }>
+  setBadgeSelection: (selection: BadgeSelection) => Promise<{ success: boolean; status?: BadgeStatus; error?: string }>
+  readConfig: () => Promise<{ success: boolean; badge?: BadgeId; config?: BadgeConfig; ignoredKeys?: string[]; error?: string }>
+  writeConfig: (
+    config: BadgeConfig,
+    expectedBadge?: BadgeId,
+    baseline?: BadgeConfig
+  ) => Promise<{ success: boolean; changed?: boolean; error?: string }>
   flashFirmware: (filePath: string) => Promise<{ success: boolean; message?: string; error?: string }>
   selectFirmware: () => Promise<{ success: boolean; filePath?: string; canceled?: boolean }>
   listApps: () => Promise<{ success: boolean; apps?: AppInfo[]; error?: string }>
@@ -77,6 +86,11 @@ export interface ElectronAPI {
   simulatorLaunch: (config: BadgeConfig, appPath?: string) => Promise<{ success: boolean; message?: string; pid?: number; error?: string }>
   simulatorListApps: () => Promise<{ success: boolean; apps?: SimulatorAppInfo[]; error?: string }>
   simulatorOpenFolder: () => Promise<{ success: boolean; error?: string }>
+
+  // USB serial
+  serialStatus: () => Promise<SerialStatus>
+  serialEnterDiskMode: () => Promise<{ success: boolean; message?: string; error?: string }>
+  serialEnterBootloader: () => Promise<{ success: boolean; message?: string; error?: string }>
 }
 
 declare global {

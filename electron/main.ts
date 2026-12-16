@@ -1,34 +1,76 @@
 import { app, BrowserWindow, ipcMain, dialog, shell } from 'electron'
 import { join, dirname } from 'path'
 import * as fs from 'fs'
+import * as os from 'os'
 import * as path from 'path'
 import { fileURLToPath } from 'url'
-import { spawn, exec } from 'child_process'
+import { spawn, exec, execFile } from 'child_process'
 import { promisify } from 'util'
+import {
+  BADGE_PROFILES,
+  FALLBACK_BADGE_ID,
+  detectBadge,
+  emptyConfig,
+  isBadgeId,
+  type BadgeConfig,
+  type BadgeId,
+  type BadgeProfile,
+  type BadgeSelection
+} from '../src/shared/badges'
+import { applyEdits, mergeSecrets, readSecrets, renderSecrets, secretKeys, serializeValue, updateSecrets } from '../src/shared/secretsFile'
 
 const execAsync = promisify(exec)
+const execFileAsync = promisify(execFile)
 
 // ESM __dirname polyfill
 const __filename = fileURLToPath(import.meta.url)
 const __dirname = dirname(__filename)
 
-// Badge file operations
-interface BadgeConfig {
-  WIFI_SSID: string
-  WIFI_PASSWORD: string
-  GITHUB_USERNAME: string
-  GITHUB_TOKEN: string
-  WEATHER_LOCATION?: string | null
-  WLED_IP?: string
-}
-
 interface BadgeInfo {
   connected: boolean
   path: string | null
-  mode: 'disk' | 'bootsel' | 'disconnected'
+  mode: 'disk' | 'bootsel' | 'serial' | 'disconnected'
+  serialPort: string | null
+  detectedBadge: BadgeId | null
+  selection: BadgeSelection
+  badge: BadgeId
 }
 
 let mainWindow: BrowserWindow | null = null
+
+// ==================== BADGE SELECTION ====================
+
+interface AppSettings {
+  badgeSelection: BadgeSelection
+  lastDetectedBadge?: BadgeId
+}
+
+function settingsPath(): string {
+  return path.join(app.getPath('userData'), 'settings.json')
+}
+
+function loadSettings(): AppSettings {
+  try {
+    const parsed = JSON.parse(fs.readFileSync(settingsPath(), 'utf-8'))
+    return {
+      badgeSelection: isBadgeId(parsed.badgeSelection) ? parsed.badgeSelection : 'auto',
+      lastDetectedBadge: isBadgeId(parsed.lastDetectedBadge) ? parsed.lastDetectedBadge : undefined
+    }
+  } catch {
+    return { badgeSelection: 'auto' }
+  }
+}
+
+function saveSettings(settings: AppSettings): void {
+  fs.mkdirSync(path.dirname(settingsPath()), { recursive: true })
+  fs.writeFileSync(settingsPath(), JSON.stringify(settings, null, 2), 'utf-8')
+}
+
+let settings: AppSettings = { badgeSelection: 'auto' }
+
+function currentProfile(): BadgeProfile {
+  return BADGE_PROFILES[findBadgePath().badge]
+}
 
 const createWindow = () => {
   // Use the CommonJS preload file directly (not the vite-built one)
@@ -65,12 +107,21 @@ const createWindow = () => {
     mainWindow.loadFile(join(__dirname, '../dist/index.html'))
   }
 
+  // Open external links (docs, web simulator) in the default browser
+  mainWindow.webContents.setWindowOpenHandler(({ url }) => {
+    if (/^https?:\/\//.test(url)) shell.openExternal(url)
+    return { action: 'deny' }
+  })
+
   mainWindow.on('closed', () => {
     mainWindow = null
   })
 }
 
-app.whenReady().then(createWindow)
+app.whenReady().then(() => {
+  settings = loadSettings()
+  createWindow()
+})
 
 app.on('window-all-closed', () => {
   if (process.platform !== 'darwin') {
@@ -111,148 +162,179 @@ function findBadgePath(): BadgeInfo {
   for (const volPath of volumePaths) {
     if (fs.existsSync(volPath)) {
       // Check if it's disk mode (has secrets.py, main.py, or apps folder) or bootsel (RP2350)
-      const isBootsel = volPath.includes('RP2350')
+      const isBootsel = volPath.includes('RP2350') || fs.existsSync(path.join(volPath, 'INFO_UF2.TXT'))
       const hasSecrets = fs.existsSync(path.join(volPath, 'secrets.py'))
       const hasMain = fs.existsSync(path.join(volPath, 'main.py'))
       const hasApps = fs.existsSync(path.join(volPath, 'apps'))
       const isDiskMode = hasSecrets || hasMain || hasApps
       
       if (isDiskMode || isBootsel) {
-        return {
+        const detectedBadge = isBootsel ? null : detectBadgeOnVolume(volPath)
+        return withSelection({
           connected: true,
           path: volPath,
-          mode: isBootsel ? 'bootsel' : 'disk'
-        }
+          mode: isBootsel ? 'bootsel' : 'disk',
+          detectedBadge
+        })
       }
     }
   }
 
-  return { connected: false, path: null, mode: 'disconnected' }
+  return withSelection({ connected: false, path: null, mode: 'disconnected', detectedBadge: null })
+}
+
+function withSelection(info: Omit<BadgeInfo, 'selection' | 'badge' | 'serialPort'>): BadgeInfo {
+  if (info.detectedBadge && info.detectedBadge !== settings.lastDetectedBadge) {
+    settings = { ...settings, lastDetectedBadge: info.detectedBadge }
+    try {
+      saveSettings(settings)
+    } catch (error) {
+      console.error('Failed to save settings:', error)
+    }
+  }
+  const badge =
+    settings.badgeSelection !== 'auto'
+      ? settings.badgeSelection
+      : info.detectedBadge ?? settings.lastDetectedBadge ?? FALLBACK_BADGE_ID
+  return { ...info, serialPort: null, selection: settings.badgeSelection, badge }
+}
+
+// Like findBadgePath, but also looks for a running badge on USB serial when the
+// selected badge is configured that way
+async function getBadgeStatus(): Promise<BadgeInfo> {
+  const status = findBadgePath()
+  if (status.connected) return status
+  const usesSerial = BADGE_PROFILES[status.badge].configTarget === 'serial'
+  // On first run nothing is known yet, so a running badge on USB gets a hint to pick it
+  const typeUnknown = settings.badgeSelection === 'auto' && !settings.lastDetectedBadge
+  if (!usesSerial && !typeUnknown) return status
+  const mpremote = await getMpremote()
+  const port = mpremote ? await findBadgeSerialPort(mpremote) : null
+  if (!port) return status
+  return usesSerial ? { ...status, connected: true, mode: 'serial', serialPort: port } : { ...status, serialPort: port }
+}
+
+// Some firmware exposes apps at the volume root, some under system/
+function appsDirs(volPath: string): string[] {
+  return [path.join(volPath, 'apps'), path.join(volPath, 'system', 'apps')].filter(dir => fs.existsSync(dir))
+}
+
+function primaryAppsDir(volPath: string): string {
+  return appsDirs(volPath)[0] ?? path.join(volPath, 'apps')
+}
+
+function findInstalledApp(volPath: string, appName: string): string | null {
+  for (const dir of appsDirs(volPath)) {
+    const candidate = path.join(dir, appName)
+    if (fs.existsSync(candidate)) return candidate
+  }
+  return null
+}
+
+function isAppDir(dir: string): boolean {
+  return fs.existsSync(path.join(dir, '__init__.py')) || fs.existsSync(path.join(dir, '__init__.mpy'))
+}
+
+function detectBadgeOnVolume(volPath: string): BadgeId | null {
+  const apps = appsDirs(volPath).flatMap(dir => {
+    try {
+      return fs.readdirSync(dir)
+    } catch {
+      return []
+    }
+  })
+  const readText = (file: string) => {
+    try {
+      return fs.readFileSync(path.join(volPath, file), 'utf-8')
+    } catch {
+      return ''
+    }
+  }
+  // Only key names are inspected; secret values are never logged or returned
+  return detectBadge({ apps, mainPy: readText('main.py'), secretKeys: secretKeys(readText('secrets.py')) })
 }
 
 // Get badge connection status
 ipcMain.handle('badge:getStatus', async () => {
-  return findBadgePath()
+  return getBadgeStatus()
+})
+
+ipcMain.handle('badge:setSelection', async (_, selection: BadgeSelection) => {
+  if (selection !== 'auto' && !isBadgeId(selection)) {
+    return { success: false, error: `Unknown badge: ${selection}` }
+  }
+  settings = { ...settings, badgeSelection: selection }
+  try {
+    saveSettings(settings)
+  } catch (error) {
+    return { success: false, error: `Failed to save badge selection: ${error}` }
+  }
+  return { success: true, status: await getBadgeStatus() }
 })
 
 // Read secrets.py from badge
 ipcMain.handle('badge:readConfig', async () => {
   const badgeInfo = findBadgePath()
-  
+  const profile = BADGE_PROFILES[badgeInfo.badge]
+
+  if (profile.configTarget === 'serial') {
+    return readConfigOverSerial(profile)
+  }
+
   if (!badgeInfo.connected || badgeInfo.mode !== 'disk' || !badgeInfo.path) {
     return { success: false, error: 'Badge not connected in disk mode' }
   }
 
   const secretsPath = path.join(badgeInfo.path, 'secrets.py')
-  
+
   if (!fs.existsSync(secretsPath)) {
-    // Return default config if secrets.py doesn't exist
-    return {
-      success: true,
-      config: {
-        WIFI_SSID: '',
-        WIFI_PASSWORD: '',
-        GITHUB_USERNAME: '',
-        GITHUB_TOKEN: '',
-        WEATHER_LOCATION: null,
-        WLED_IP: ''
-      }
-    }
+    return { success: true, badge: profile.id, config: emptyConfig(profile) }
   }
 
   try {
     const content = fs.readFileSync(secretsPath, 'utf-8')
-    const config: BadgeConfig = {
-      WIFI_SSID: '',
-      WIFI_PASSWORD: '',
-      GITHUB_USERNAME: '',
-      GITHUB_TOKEN: '',
-      WEATHER_LOCATION: null,
-      WLED_IP: ''
-    }
-
-    // Parse Python file
-    const lines = content.split('\n')
-    for (const line of lines) {
-      const match = line.match(/^(\w+)\s*=\s*["'](.*)["']/)
-      if (match) {
-        const [, key, value] = match
-        if (key in config) {
-          (config as unknown as Record<string, string>)[key] = value
-        }
-      }
-    }
-
-    return { success: true, config }
+    return { success: true, badge: profile.id, config: readSecrets(content, profile) }
   } catch (error) {
     return { success: false, error: `Failed to read config: ${error}` }
   }
 })
 
-// Helper to escape Python string values
-function escapePythonString(str: string): string {
-  return str
-    .replace(/\\/g, '\\\\')  // Escape backslashes first
-    .replace(/"/g, '\\"')    // Escape double quotes
-    .replace(/\n/g, '\\n')   // Escape newlines
-    .replace(/\r/g, '\\r')   // Escape carriage returns
-    .replace(/\t/g, '\\t')   // Escape tabs
-}
-
-// Write secrets.py to badge
-ipcMain.handle('badge:writeConfig', async (_, config: BadgeConfig) => {
+// Write secrets.py to badge, keeping any lines this app does not manage
+ipcMain.handle('badge:writeConfig', async (_, config: BadgeConfig, expectedBadge?: BadgeId, baseline?: BadgeConfig) => {
   const badgeInfo = findBadgePath()
-  
+  const profile = BADGE_PROFILES[badgeInfo.badge]
+
+  if (expectedBadge && expectedBadge !== profile.id) {
+    return { success: false, error: 'The selected badge changed. Reload the configuration and try again.' }
+  }
+  if (profile.configTarget === 'serial') {
+    return writeConfigOverSerial(profile, config, baseline)
+  }
   if (!badgeInfo.connected || badgeInfo.mode !== 'disk' || !badgeInfo.path) {
     return { success: false, error: 'Badge not connected in disk mode' }
   }
 
   const secretsPath = path.join(badgeInfo.path, 'secrets.py')
-  
-  // Escape all values for Python string safety
-  const wifiSsid = escapePythonString(config.WIFI_SSID || '')
-  const wifiPassword = escapePythonString(config.WIFI_PASSWORD || '')
-  const githubUsername = escapePythonString(config.GITHUB_USERNAME || '')
-  const githubToken = escapePythonString(config.GITHUB_TOKEN || '')
-  const weatherLocation = config.WEATHER_LOCATION ? escapePythonString(config.WEATHER_LOCATION) : ''
-  const wledIp = config.WLED_IP ? escapePythonString(config.WLED_IP) : ''
-  
-  // Build clean Python file - using Unix line endings (LF)
-  const lines = [
-    '# Badge Configuration',
-    '# Generated by GitHub Badge Customizer',
-    '',
-    '# WiFi Settings (2.4GHz network required)',
-    `WIFI_SSID = "${wifiSsid}"`,
-    `WIFI_PASSWORD = "${wifiPassword}"`,
-    '',
-    '# GitHub Settings',
-    `GITHUB_USERNAME = "${githubUsername}"`,
-    `GITHUB_TOKEN = "${githubToken}"`,
-    '',
-    '# Optional Settings',
-    weatherLocation ? `WEATHER_LOCATION = "${weatherLocation}"` : 'WEATHER_LOCATION = None',
-    wledIp ? `WLED_IP = "${wledIp}"` : 'WLED_IP = None',
-    '' // Trailing newline
-  ]
-  
-  const content = lines.join('\n')
 
   try {
-    // Write with explicit UTF-8 encoding and Unix line endings
-    fs.writeFileSync(secretsPath, content, { encoding: 'utf-8' })
-    
-    // Sync to ensure the file is flushed to the volume
-    // This is important for USB mass storage devices
-    try {
-      const fd = fs.openSync(secretsPath, 'r')
-      fs.fsyncSync(fd)
-      fs.closeSync(fd)
-    } catch {
-      // fsync might not be supported on all filesystems, that's ok
+    const existing = fs.existsSync(secretsPath) ? fs.readFileSync(secretsPath, 'utf-8') : null
+    const wanted = applyEdits(readSecrets(existing ?? '', profile), config, baseline)
+    const content = existing === null ? renderSecrets(profile, wanted) : updateSecrets(existing, profile, wanted)
+
+    if (content !== existing) {
+      fs.writeFileSync(secretsPath, content, { encoding: 'utf-8' })
+
+      // Flush to the volume; important for USB mass storage devices
+      try {
+        const fd = fs.openSync(secretsPath, 'r')
+        fs.fsyncSync(fd)
+        fs.closeSync(fd)
+      } catch {
+        // fsync might not be supported on all filesystems, that's ok
+      }
     }
-    
-    return { success: true }
+
+    return { success: true, changed: content !== existing }
   } catch (error) {
     return { success: false, error: `Failed to write config: ${error}` }
   }
@@ -265,7 +347,7 @@ ipcMain.handle('badge:flashFirmware', async (_, filePath: string) => {
   if (!badgeInfo.connected || badgeInfo.mode !== 'bootsel' || !badgeInfo.path) {
     return { 
       success: false, 
-      error: 'Badge must be in BOOTSEL mode to flash firmware. Hold HOME + press RESET, then release HOME when RP2350 drive appears.' 
+      error: `Badge must be in BOOTSEL mode to flash firmware. ${BADGE_PROFILES[badgeInfo.badge].bootloader.full}`
     }
   }
 
@@ -327,24 +409,13 @@ ipcMain.handle('badge:listApps', async () => {
     return { success: false, error: 'Badge not connected in disk mode' }
   }
 
-  // Check both system/apps and apps directories
-  const systemAppsPath = path.join(badgeInfo.path, 'system', 'apps')
-  const userAppsPath = path.join(badgeInfo.path, 'apps')
-  
   const allApps: { name: string; hasIcon: boolean }[] = []
-  
-  // Helper to scan app directory
-  const scanAppsDir = (appsPath: string) => {
-    if (!fs.existsSync(appsPath)) return
-    
+
+  for (const appsPath of appsDirs(badgeInfo.path)) {
     try {
       const entries = fs.readdirSync(appsPath, { withFileTypes: true })
       entries
-        .filter(entry => entry.isDirectory())
-        .filter(entry => {
-          const initPath = path.join(appsPath, entry.name, '__init__.py')
-          return fs.existsSync(initPath)
-        })
+        .filter(entry => entry.isDirectory() && isAppDir(path.join(appsPath, entry.name)))
         .forEach(entry => {
           // Avoid duplicates
           if (!allApps.some(a => a.name === entry.name)) {
@@ -358,31 +429,39 @@ ipcMain.handle('badge:listApps', async () => {
       console.error(`Error scanning ${appsPath}:`, error)
     }
   }
-  
-  scanAppsDir(systemAppsPath)
-  scanAppsDir(userAppsPath)
 
   return { success: true, apps: allApps }
 })
 
+function isSafeAppName(appName: string): boolean {
+  return /^[A-Za-z0-9_-]+$/.test(appName)
+}
+
 // Remove an app from the badge
 ipcMain.handle('badge:removeApp', async (_event, appName: string) => {
   const badgeInfo = findBadgePath()
+  const profile = BADGE_PROFILES[badgeInfo.badge]
   
   if (!badgeInfo.connected || badgeInfo.mode !== 'disk' || !badgeInfo.path) {
     return { success: false, error: 'Badge not connected in disk mode' }
   }
+  if (!isSafeAppName(appName)) {
+    return { success: false, error: `Invalid app name: ${appName}` }
+  }
 
-  // Prevent removing system apps
-  const protectedApps = ['menu', 'startup', 'badge']
-  if (protectedApps.includes(appName)) {
+  if (profile.protectedApps.includes(appName)) {
     return { success: false, error: `Cannot remove system app: ${appName}` }
   }
 
-  const appPath = path.join(badgeInfo.path, 'apps', appName)
+  const appPath = findInstalledApp(badgeInfo.path, appName)
   
-  if (!fs.existsSync(appPath)) {
+  if (!appPath) {
     return { success: false, error: `App not found: ${appName}` }
+  }
+  // When a badge has both folders, system/apps holds the built-in apps
+  const userAppsDir = path.join(badgeInfo.path, 'apps')
+  if (fs.existsSync(userAppsDir) && path.dirname(appPath) !== userAppsDir) {
+    return { success: false, error: `Cannot remove built-in app: ${appName}` }
   }
 
   try {
@@ -394,32 +473,32 @@ ipcMain.handle('badge:removeApp', async (_event, appName: string) => {
   }
 })
 
+// Folder of apps in the local badger/home clone that match the selected badge
+function sourceAppsPath(profile: BadgeProfile): string {
+  return path.join(getSimulatorPath(), profile.sourceDir, 'apps')
+}
+
 // Install an app from GitHub repo
 ipcMain.handle('badge:installApp', async (_event, appName: string) => {
   const badgeInfo = findBadgePath()
+  const profile = BADGE_PROFILES[badgeInfo.badge]
   
   if (!badgeInfo.connected || badgeInfo.mode !== 'disk' || !badgeInfo.path) {
     return { success: false, error: 'Badge not connected in disk mode' }
   }
+  if (!isSafeAppName(appName)) {
+    return { success: false, error: `Invalid app name: ${appName}` }
+  }
 
-  // Check if app already exists in either location
-  const systemPath = path.join(badgeInfo.path, 'system', 'apps', appName)
-  const userPath = path.join(badgeInfo.path, 'apps', appName)
-  
-  if (fs.existsSync(systemPath) || fs.existsSync(userPath)) {
+  if (findInstalledApp(badgeInfo.path, appName)) {
     return { success: false, error: `App already exists: ${appName}` }
   }
 
-  // Install to user apps directory
-  const targetPath = userPath
-
-  // Check if simulator repo is cloned (source of apps)
-  const homeDir = process.env.HOME || process.env.USERPROFILE || ''
-  const simulatorPath = path.join(homeDir, '.github-badge-customizer', 'badger-home')
-  const sourceAppPath = path.join(simulatorPath, 'badge', 'apps', appName)
+  const targetPath = path.join(primaryAppsDir(badgeInfo.path), appName)
+  const sourceAppPath = path.join(sourceAppsPath(profile), appName)
   
-  if (!fs.existsSync(sourceAppPath)) {
-    return { success: false, error: `App not found in repository. Please set up the simulator first to download apps.` }
+  if (!isAppDir(sourceAppPath)) {
+    return { success: false, error: `App not found in repository. Please download the badger/home repository on the Simulator tab first.` }
   }
 
   try {
@@ -431,12 +510,15 @@ ipcMain.handle('badge:installApp', async (_event, appName: string) => {
   }
 })
 
+const COPY_SKIP = new Set(['secrets.py', '.DS_Store', '__pycache__', '.git'])
+
 // Helper function to recursively copy a folder
 async function copyFolder(src: string, dest: string): Promise<void> {
   await fs.promises.mkdir(dest, { recursive: true })
   const entries = await fs.promises.readdir(src, { withFileTypes: true })
   
   for (const entry of entries) {
+    if (COPY_SKIP.has(entry.name)) continue
     const srcPath = path.join(src, entry.name)
     const destPath = path.join(dest, entry.name)
     
@@ -450,6 +532,9 @@ async function copyFolder(src: string, dest: string): Promise<void> {
 
 // Get available UI mods
 ipcMain.handle('badge:getAvailableMods', async () => {
+  if (!currentProfile().supportsMods) {
+    return { success: true, mods: [] }
+  }
   // Get mods from the app's badge-files/mods directory
   const appPath = app.isPackaged 
     ? path.join(process.resourcesPath, 'badge-files', 'mods')
@@ -489,6 +574,9 @@ ipcMain.handle('badge:installMod', async (_event, modName: string) => {
   
   if (!badgeInfo.connected || badgeInfo.mode !== 'disk' || !badgeInfo.path) {
     return { success: false, error: 'Badge not connected in disk mode' }
+  }
+  if (!BADGE_PROFILES[badgeInfo.badge].supportsMods) {
+    return { success: false, error: `UI mods are not available for the ${BADGE_PROFILES[badgeInfo.badge].name} badge` }
   }
 
   // Get mod source path
@@ -572,22 +660,16 @@ ipcMain.handle('badge:restoreMod', async (_event, appName: string) => {
 
 // Get available apps from simulator repo
 ipcMain.handle('badge:getAvailableApps', async () => {
-  const homeDir = process.env.HOME || process.env.USERPROFILE || ''
-  const simulatorPath = path.join(homeDir, '.github-badge-customizer', 'badger-home')
-  const appsPath = path.join(simulatorPath, 'badge', 'apps')
+  const appsPath = sourceAppsPath(currentProfile())
   
   if (!fs.existsSync(appsPath)) {
-    return { success: false, error: 'Simulator not set up. Please set up the simulator first to browse available apps.' }
+    return { success: false, error: 'badger/home is not downloaded yet. Download it on the Simulator tab to browse available apps.' }
   }
 
   try {
     const entries = await fs.promises.readdir(appsPath, { withFileTypes: true })
     const apps = entries
-      .filter(entry => entry.isDirectory())
-      .filter(entry => {
-        const initPath = path.join(appsPath, entry.name, '__init__.py')
-        return fs.existsSync(initPath)
-      })
+      .filter(entry => entry.isDirectory() && isAppDir(path.join(appsPath, entry.name)))
       .map(entry => ({
         name: entry.name,
         hasIcon: fs.existsSync(path.join(appsPath, entry.name, 'icon.png'))
@@ -698,9 +780,13 @@ function getSimulatorPath(): string {
 // Check if simulator is installed
 ipcMain.handle('simulator:checkInstalled', async () => {
   const simPath = getSimulatorPath()
-  const simulatorScript = path.join(simPath, 'simulator', 'badge_simulator.py')
+  const profile = currentProfile()
+  const simulatorScript =
+    profile.simulator.kind === 'pygame' ? path.join(simPath, profile.simulator.script) : undefined
   
-  const isInstalled = fs.existsSync(simulatorScript)
+  // The repository is "installed" when this badge's apps (and pygame script, if any) are present
+  const isInstalled =
+    fs.existsSync(sourceAppsPath(profile)) && (!simulatorScript || fs.existsSync(simulatorScript))
   
   return { 
     installed: isInstalled, 
@@ -722,8 +808,15 @@ ipcMain.handle('simulator:setup', async () => {
   try {
     // Check if already cloned
     if (fs.existsSync(simPath)) {
-      // Pull latest changes
-      await execAsync('git pull', { cwd: simPath })
+      // The simulator writes secrets.py into the clone; restore them so the pull can't conflict
+      for (const file of ['badge/secrets.py', 'badge25/secrets.py']) {
+        try {
+          await execFileAsync('git', ['checkout', '--', file], { cwd: simPath })
+        } catch {
+          // File not tracked in this revision
+        }
+      }
+      await execFileAsync('git', ['pull', '--ff-only'], { cwd: simPath })
       return { success: true, message: 'Simulator updated!' }
     }
     
@@ -798,8 +891,12 @@ ipcMain.handle('simulator:installPygame', async () => {
 // Launch simulator with config
 ipcMain.handle('simulator:launch', async (_, config: BadgeConfig, appPath?: string) => {
   const simPath = getSimulatorPath()
-  const simulatorScript = path.join(simPath, 'simulator', 'badge_simulator.py')
-  const badgePath = path.join(simPath, 'badge')
+  const profile = currentProfile()
+  if (profile.simulator.kind !== 'pygame') {
+    return { success: false, error: `The ${profile.name} badge uses the web simulator at ${profile.simulator.url}` }
+  }
+  const simulatorScript = path.join(simPath, profile.simulator.script)
+  const badgePath = path.join(simPath, profile.sourceDir)
   const secretsPath = path.join(badgePath, 'secrets.py')
   
   if (!fs.existsSync(simulatorScript)) {
@@ -807,18 +904,9 @@ ipcMain.handle('simulator:launch', async (_, config: BadgeConfig, appPath?: stri
   }
   
   // Write secrets.py to simulator's badge directory
-  const secretsContent = `# Badge Configuration for Simulator
-# Generated by GitHub Badge Customizer
-
-WIFI_SSID = "${escapePythonString(config.WIFI_SSID || '')}"
-WIFI_PASSWORD = "${escapePythonString(config.WIFI_PASSWORD || '')}"
-GITHUB_USERNAME = "${escapePythonString(config.GITHUB_USERNAME || '')}"
-GITHUB_TOKEN = "${escapePythonString(config.GITHUB_TOKEN || '')}"
-${config.WEATHER_LOCATION ? `WEATHER_LOCATION = "${escapePythonString(config.WEATHER_LOCATION)}"` : 'WEATHER_LOCATION = None'}
-${config.WLED_IP ? `WLED_IP = "${escapePythonString(config.WLED_IP)}"` : 'WLED_IP = None'}
-`
-  
   try {
+    const fieldLines = profile.configFields.map(field => `${field.key} = ${serializeValue(field, config[field.key])}`)
+    const secretsContent = ['# Badge Configuration for Simulator', '# Generated by GitHub Badge Customizer', '', ...fieldLines, ''].join('\n')
     fs.writeFileSync(secretsPath, secretsContent, 'utf-8')
   } catch (error) {
     return { success: false, error: `Failed to write simulator config: ${error}` }
@@ -861,8 +949,7 @@ ${config.WLED_IP ? `WLED_IP = "${escapePythonString(config.WLED_IP)}"` : 'WLED_I
 
 // List available apps in simulator
 ipcMain.handle('simulator:listApps', async () => {
-  const simPath = getSimulatorPath()
-  const appsPath = path.join(simPath, 'badge', 'apps')
+  const appsPath = sourceAppsPath(currentProfile())
   
   if (!fs.existsSync(appsPath)) {
     return { success: false, error: 'Simulator apps directory not found' }
@@ -871,11 +958,7 @@ ipcMain.handle('simulator:listApps', async () => {
   try {
     const entries = fs.readdirSync(appsPath, { withFileTypes: true })
     const apps = entries
-      .filter(entry => entry.isDirectory())
-      .filter(entry => {
-        const initPath = path.join(appsPath, entry.name, '__init__.py')
-        return fs.existsSync(initPath)
-      })
+      .filter(entry => entry.isDirectory() && isAppDir(path.join(appsPath, entry.name)))
       .map(entry => ({
         name: entry.name,
         path: path.join(appsPath, entry.name),
@@ -899,3 +982,177 @@ ipcMain.handle('simulator:openFolder', async () => {
   
   return { success: false, error: 'Simulator not installed' }
 })
+
+// ==================== USB SERIAL (mpremote) ====================
+
+const BADGE_USB_ID = '2e8a:1101'
+
+async function findMpremote(): Promise<string | null> {
+  const home = process.env.HOME || process.env.USERPROFILE || ''
+  const candidates = [
+    'mpremote',
+    '/opt/homebrew/bin/mpremote',
+    '/usr/local/bin/mpremote',
+    path.join(home, '.local', 'bin', 'mpremote')
+  ]
+  for (const candidate of candidates) {
+    try {
+      await execFileAsync(candidate, ['version'], { timeout: 5000 })
+      return candidate
+    } catch {
+      // Try the next location
+    }
+  }
+  return null
+}
+
+let cachedMpremote: string | null = null
+
+async function getMpremote(): Promise<string | null> {
+  if (!cachedMpremote) cachedMpremote = await findMpremote()
+  return cachedMpremote
+}
+
+// Only one process can own the badge's serial port, so run sessions one at a time
+let serialQueue: Promise<unknown> = Promise.resolve()
+function withSerial<T>(task: () => Promise<T>): Promise<T> {
+  const run = serialQueue.then(task, task)
+  serialQueue = run.catch(() => undefined)
+  return run
+}
+
+async function findBadgeSerialPort(mpremote: string): Promise<string | null> {
+  try {
+    const { stdout } = await execFileAsync(mpremote, ['devs'], { timeout: 5000 })
+    const line = stdout.split('\n').find(l => l.toLowerCase().includes(BADGE_USB_ID))
+    return line ? line.trim().split(/\s+/)[0] : null
+  } catch {
+    return null
+  }
+}
+
+ipcMain.handle('serial:status', async () => {
+  const mpremote = await getMpremote()
+  const port = mpremote ? await findBadgeSerialPort(mpremote) : null
+  return { mpremote: mpremote !== null, port }
+})
+
+// The badge reboots as soon as the command runs, so a dropped connection is expected
+async function runRebootCommand(code: string, label: string) {
+  if (!currentProfile().supportsSerialControl) {
+    return { success: false, error: `${currentProfile().name} badges can't be switched over USB serial` }
+  }
+  const target = await serialTarget()
+  if ('error' in target) return { success: false, error: target.error }
+  try {
+    await withSerial(() => execFileAsync(target.mpremote, ['connect', target.port, 'exec', code], { timeout: 15000 }))
+  } catch (error) {
+    const message = String(error)
+    if (!/disconnect|device reports readiness|could not|timed out|SerialException|Errno|ETIMEDOUT/i.test(message)) {
+      return { success: false, error: `Failed to switch to ${label}: ${message}` }
+    }
+  }
+  return { success: true, message: `Badge is restarting into ${label}` }
+}
+
+ipcMain.handle('serial:enterDiskMode', async () =>
+  runRebootCommand('import powman; powman.reset_into_msc()', 'disk mode')
+)
+
+ipcMain.handle('serial:enterBootloader', async () =>
+  runRebootCommand('import machine; machine.bootloader()', 'bootloader mode')
+)
+
+async function serialTarget(): Promise<{ mpremote: string; port: string } | { error: string }> {
+  const mpremote = await getMpremote()
+  if (!mpremote) {
+    return { error: 'mpremote not found. Install it with: python3 -m pip install mpremote' }
+  }
+  const port = await findBadgeSerialPort(mpremote)
+  if (!port) {
+    return { error: 'No running badge found on USB. If the BADGER drive is showing, eject it and let the badge restart.' }
+  }
+  return { mpremote, port }
+}
+
+const SECRETS_MARKER = '@@BADGE_SECRETS@@'
+const READ_SECRETS_CODE = [
+  'import json',
+  'def _read(p):',
+  '    try:',
+  '        with open(p) as f:',
+  '            return f.read()',
+  '    except OSError:',
+  '        return None',
+  `print("${SECRETS_MARKER}" + json.dumps({"root": _read("/secrets.py"), "system": _read("/system/secrets.py")}))`
+].join('\n')
+
+async function readSecretsOverSerial(mpremote: string, port: string): Promise<{ root: string | null; system: string | null }> {
+  const { stdout } = await execFileAsync(mpremote, ['connect', port, 'exec', READ_SECRETS_CODE], {
+    timeout: 20000,
+    maxBuffer: 1024 * 1024
+  })
+  const line = stdout.split('\n').find(l => l.startsWith(SECRETS_MARKER))
+  if (!line) throw new Error('The badge did not return its settings')
+  return JSON.parse(line.slice(SECRETS_MARKER.length))
+}
+
+async function resetBadge(mpremote: string, port: string): Promise<void> {
+  try {
+    await execFileAsync(mpremote, ['connect', port, 'reset'], { timeout: 10000 })
+  } catch {
+    // The port drops while the badge reboots
+  }
+}
+
+async function readConfigOverSerial(profile: BadgeProfile) {
+  const target = await serialTarget()
+  if ('error' in target) return { success: false, error: target.error }
+  try {
+    const files = await withSerial(async () => {
+      try {
+        return await readSecretsOverSerial(target.mpremote, target.port)
+      } finally {
+        await resetBadge(target.mpremote, target.port)
+      }
+    })
+    const { config, ignoredKeys } = mergeSecrets(files.system, files.root, profile)
+    return { success: true, badge: profile.id, config, ignoredKeys }
+  } catch (error) {
+    return { success: false, error: `Failed to read config over USB: ${error}` }
+  }
+}
+
+async function writeConfigOverSerial(profile: BadgeProfile, config: BadgeConfig, baseline?: BadgeConfig) {
+  const target = await serialTarget()
+  if ('error' in target) return { success: false, error: target.error }
+
+  let tempDir: string | null = null
+  try {
+    return await withSerial(async () => {
+      try {
+        const files = await readSecretsOverSerial(target.mpremote, target.port)
+        // Start from the file the badge actually uses so unmanaged keys survive
+        const base = files.root ?? files.system
+        const wanted = applyEdits(mergeSecrets(files.system, files.root, profile).config, config, baseline)
+        const content = base ? updateSecrets(base, profile, wanted) : renderSecrets(profile, wanted)
+        if (content === files.root) return { success: true, changed: false }
+
+        tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'badge-secrets-'))
+        const tempFile = path.join(tempDir, 'secrets.py')
+        fs.writeFileSync(tempFile, content, { encoding: 'utf-8', mode: 0o600 })
+        await execFileAsync(target.mpremote, ['connect', target.port, 'fs', 'cp', tempFile, ':/secrets.py'], { timeout: 20000 })
+
+        const check = await readSecretsOverSerial(target.mpremote, target.port)
+        if (check.root !== content) throw new Error('The badge did not keep the new settings')
+        return { success: true, changed: true }
+      } finally {
+        await resetBadge(target.mpremote, target.port)
+      }
+    })
+  } catch (error) {
+    return { success: false, error: `Failed to write config over USB: ${error}` }
+  } finally {
+    if (tempDir) fs.rmSync(tempDir, { recursive: true, force: true })
+  }
+}
